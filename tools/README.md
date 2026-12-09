@@ -1,6 +1,6 @@
 # The agent boxes
 
-Five scripts that run a coding agent in a VM confined to `$PWD`, so the agent
+Six scripts that run a coding agent in a VM confined to `$PWD`, so the agent
 can have every permission and the VM is the boundary. On a Mac that's Apple's
 `container`; on Linux (Arch), a rootless podman container booted as a krun
 microVM; on Windows, WSL2 with rootless podman (see
@@ -13,6 +13,7 @@ objects and refs live.
 | script | agent |
 |---|---|
 | [`claude-box`](claude-box) | Claude Code (talks to Anthropic) |
+| [`codex-box`](codex-box) | Codex CLI (talks to OpenAI) |
 | [`agy-box`](agy-box) | Antigravity CLI (`agy`, talks to Google), Gemini CLI's successor |
 | [`pi-box`](pi-box) | pi, against [the local LLM server](../README.md) |
 | [`opencode-box`](opencode-box) | OpenCode, against the local LLM server |
@@ -23,7 +24,9 @@ flags, Docker/ssh bridging). Each script sources the copy next to it, so keep
 them together.
 
 claude-box and agy-box sign in on first launch (agy prints a URL; paste the
-code back). Logins survive `--clean`.
+code back). codex-box signs in with `codex-box login --device-auth` (a ChatGPT
+plan; the browser login's callback can't reach the VM) or takes
+`OPENAI_API_KEY`. Logins survive `--clean`.
 
 ## Naming
 
@@ -292,7 +295,8 @@ through the proxy, which injects credentials only over HTTPS. Each rule's
 
 Create `~/.box.default.proxy.json` (or `~/.box.<profile>.proxy.json`). See the
 [proxy guide](proxy.md) for a complete example covering localllm, OpenCode Go,
-BigQuery, and GitHub, plus credential setup and rule options. Edits to the
+BigQuery, and GitHub, plus credential setup and rule options, and the hosts
+[Codex](proxy.md#codex) needs. Edits to the
 file apply to running boxes ([what can't](proxy.md#editing-the-config-while-a-box-runs)).
 
 A launch whose proxy config the box could write, or one started from `$HOME`
@@ -319,13 +323,14 @@ does not (it writes to `/usr`).
 | box | home | `--clean` keeps |
 |---|---|---|
 | `claude-box` | `~/.claude-box` | `.claude/` |
+| `codex-box` | `~/.codex-box` | `.codex/` |
 | `agy-box` | `~/.agy-box` | `.gemini/` |
 | `pi-box` | `~/.pi-box` | `.pi/` |
 | `opencode-box` | `~/.opencode-box` | `.config/opencode/`, `.local/share/opencode/`, `.local/state/opencode/` |
 | `ocr-box` | `~/.ocr-box` | `.opencodereview/` |
 
-**3. Env knobs.** Prefixed per box: `CL_BOX_`, `AGY_BOX_`, `PI_BOX_`,
-`OC_BOX_`, `OCR_BOX_`.
+**3. Env knobs.** Prefixed per box: `CL_BOX_`, `CX_BOX_`, `AGY_BOX_`,
+`PI_BOX_`, `OC_BOX_`, `OCR_BOX_`.
 
 | knob | does |
 |---|---|
@@ -474,6 +479,7 @@ telemetry, update checks (the version lives in the image) and catalog fetches.
 |---|---|
 | all boxes | `GH_NO_UPDATE_NOTIFIER=1`, `GH_NO_EXTENSION_UPDATE_NOTIFIER=1`, `NPM_CONFIG_UPDATE_NOTIFIER=false`, `DO_NOT_TRACK=1` |
 | `claude-box` | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `ENABLE_CLAUDEAI_MCP_SERVERS=false` |
+| `codex-box` | `check_for_update_on_startup = false`, `[analytics] enabled = false` in its `config.toml` (Codex has no env vars for them) |
 | `agy-box` | `AGY_CLI_DISABLE_AUTO_UPDATE=true`; telemetry is an account setting, turn it off in `/config` |
 | `pi-box` | `PI_OFFLINE=1`; its packages are baked into the image (see below) |
 | `opencode-box` | `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_LSP_DOWNLOAD=1`, `OPENCODE_DISABLE_SHARE=true` |
@@ -492,7 +498,7 @@ Agents print resume hints like `pi --session <id>` or `claude --resume <id>`.
 Alias the wrappers so those paste as-is:
 
 ```bash
-alias pi=pi-box claude=claude-box opencode=opencode-box agy=agy-box
+alias pi=pi-box claude=claude-box codex=codex-box opencode=opencode-box agy=agy-box
 ```
 
 (Pick other names if you also have the agents installed natively.)

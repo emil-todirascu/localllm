@@ -1315,6 +1315,158 @@ PY
   [[ $status -ne 0 && $output == *"needs TAVILY_API_KEY"* ]]
 }
 
+# --------------------------------------------------------------- codex-box ----
+# A full launch against the stubs: ensure_settings edits config.toml, box_run
+# records what the box would be started with.
+cx_run() {
+  export CX_BOX_RUNTIME=crun
+  run bash "$TOOLS/codex-box" --no-proxy "$@"
+}
+
+cx_config() { printf '%s' "$HOME/.codex-box/.codex/config.toml"; }
+
+@test "codex: the box runs codex with its home, the keys by name, a subcommand as given" {
+  export OPENAI_API_KEY=sk-not-on-disk
+  cx_run login --device-auth
+  [[ $status -eq 0 ]]
+  run_has --volume "$HOME/.codex-box:/root"
+  run_has --env OPENAI_API_KEY
+  run_has --env CODEX_API_KEY
+  run_has codex-box login
+  run_has login --device-auth
+  [[ -z $(grep -rl sk-not-on-disk "$FAKE_DIR/run.args" "$HOME/.codex-box") ]]
+}
+
+@test "codex config: no sandbox, prompts, update check or analytics, and \$PWD trusted" {
+  cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  [[ $(cat "$(cx_config)") == "check_for_update_on_startup = false
+sandbox_mode = \"danger-full-access\"
+approval_policy = \"never\"
+
+[analytics]
+enabled = false
+
+[projects.\"$PWD\"]
+trust_level = \"trusted\"" ]]
+}
+
+@test "codex config: only the box's keys change, the rest stays as written" {
+  mkdir -p "$(dirname "$(cx_config)")"
+  cat >"$(cx_config)" <<TOML
+# mine
+model = "gpt-5" # a comment
+approval_policy = "on-request"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+
+[projects."$PWD"]
+trust_level = "untrusted"
+TOML
+  cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  [[ $(cat "$(cx_config)") == "# mine
+model = \"gpt-5\" # a comment
+approval_policy = \"never\"
+check_for_update_on_startup = false
+sandbox_mode = \"danger-full-access\"
+
+[mcp_servers.docs]
+command = \"docs-mcp\"
+
+[projects.\"$PWD\"]
+trust_level = \"trusted\"
+
+[analytics]
+enabled = false" ]]
+  # and a second launch changes nothing
+  cp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+  cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  cmp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "codex config: a changed value keeps its comment, and the file its CRLF" {
+  python3 -c 'import tomllib' 2>/dev/null || skip "python3 has no tomllib to check with"
+  mkdir -p "$(dirname "$(cx_config)")"
+  printf 'model = "x"\r\ncheck_for_update_on_startup = true # mine\r\n' >"$(cx_config)"
+  cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  grep -qxF $'check_for_update_on_startup = false # mine\r' "$(cx_config)"
+  [[ -z $(grep -v $'\r$' "$(cx_config)") ]]
+}
+
+@test "codex config: a key already set another way is left as it is" {
+  python3 -c 'import tomllib' 2>/dev/null || skip "python3 has no tomllib to check with"
+  mkdir -p "$(dirname "$(cx_config)")"
+  cat >"$(cx_config)" <<TOML
+'approval_policy' = 'never'
+sandbox_mode = "danger-full-access"
+check_for_update_on_startup = false
+analytics = { enabled = false }
+
+[projects]
+"$PWD" = { trust_level = "trusted" }
+TOML
+  cp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+  cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  cmp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "codex config: text in a multi-line string is never taken for a key" {
+  python3 -c 'import tomllib' 2>/dev/null || skip "python3 has no tomllib to check with"
+  mkdir -p "$(dirname "$(cx_config)")"
+  printf '%s\n' 'developer_instructions = """' 'check_for_update_on_startup = true' \
+    '[docs](https://example.com)' '"""' >"$(cx_config)"
+  cp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+  cx_run --shell -c true
+  [[ $status -ne 0 && $output == *"left $(cx_config) alone"* ]]
+  cmp "$(cx_config)" "$BATS_TEST_TMPDIR/before"
+  call_lacks "podman run"
+}
+
+@test "codex config: without tomllib a fresh home is set up, an existing file is left alone" {
+  mkdir -p "$BATS_TEST_TMPDIR/py"
+  echo 'raise ImportError' >"$BATS_TEST_TMPDIR/py/tomllib.py"
+  PYTHONPATH="$BATS_TEST_TMPDIR/py" cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  grep -qxF 'approval_policy = "never"' "$(cx_config)"
+  printf 'model = "x"\n' >"$(cx_config)"
+  PYTHONPATH="$BATS_TEST_TMPDIR/py" cx_run --shell -c true
+  [[ $status -ne 0 && $output == *"needs Python 3.11+"* ]]
+  [[ $(cat "$(cx_config)") == 'model = "x"' ]]
+}
+
+@test "codex config: CX_BOX_YOLO=0 and CX_BOX_TRUST=0 keep Codex's own prompts" {
+  mkdir -p "$(dirname "$(cx_config)")"
+  printf 'sandbox_mode = "read-only"\n' >"$(cx_config)"
+  CX_BOX_YOLO=0 CX_BOX_TRUST=0 cx_run --shell -c true
+  [[ $status -eq 0 ]]
+  # yours stays; the box adds no approval_policy and no trust
+  grep -qxF 'sandbox_mode = "read-only"' "$(cx_config)"
+  [[ -z $(grep 'approval_policy\|projects' "$(cx_config)") ]]
+  grep -qxF 'check_for_update_on_startup = false' "$(cx_config)"
+  # a later opt-out drops what the box set, so Codex's defaults come back
+  cx_run --shell -c true
+  grep -qxF 'sandbox_mode = "danger-full-access"' "$(cx_config)"
+  grep -qxF 'approval_policy = "never"' "$(cx_config)"
+  CX_BOX_YOLO=0 cx_run --shell -c true
+  [[ -z $(grep 'sandbox_mode\|approval_policy' "$(cx_config)") ]]
+  grep -qxF 'trust_level = "trusted"' "$(cx_config)"
+}
+
+@test "codex config: a file the line edits would break is left alone, and no box starts" {
+  python3 -c 'import tomllib' 2>/dev/null || skip "python3 has no tomllib to check with"
+  mkdir -p "$(dirname "$(cx_config)")"
+  printf 'analytics = { enabled = true }\n' >"$(cx_config)"
+  cx_run --shell -c true
+  [[ $status -ne 0 && $output == *"left $(cx_config) alone"* ]]
+  [[ $(cat "$(cx_config)") == 'analytics = { enabled = true }' ]]
+  call_lacks "podman run"
+}
+
 # -------------------------------------------------------------------- wt -----
 @test "wt: add, merge and rm under <parent>/<WT_DIR>/<project>/<slug>" {
   cd "$BATS_TEST_TMPDIR"
