@@ -129,6 +129,35 @@ Storage clients also need `bigquerystorage.googleapis.com` allowed and its own
 token rule. Keep Google credential rules scoped to exact hosts, never
 `*.googleapis.com`.
 
+### Codex
+
+`codex-box` needs these hosts in `allow`:
+
+- `auth.openai.com`: ChatGPT sign-in (`codex-box login --device-auth`) and
+  its token refreshes;
+- `chatgpt.com`: the model, when signed in with a ChatGPT plan;
+- `api.openai.com`: the model with an API key (HTTPS and WebSocket).
+
+At startup Codex also syncs its curated plugin catalog from `github.com`,
+`api.github.com` and `files.openai.com`. Without those it logs a warning and
+carries on.
+
+A ChatGPT login lives in the box's home (`~/.codex-box/.codex/auth.json`),
+because Codex refreshes it itself. An API key can stay on the host:
+
+```json
+{
+  "host": "api.openai.com",
+  "header": "authorization",
+  "with": "Bearer {env:OPENAI_API_KEY}",
+  "fake_env": ["OPENAI_API_KEY", "CODEX_API_KEY"]
+}
+```
+
+codex-box passes both names into the box, so mask both. Don't store the key
+with `codex-box login --with-api-key` as well: that writes it into the box's
+home.
+
 ## Editing the config while a box runs
 
 Save the config and the running proxy picks it up; no restart. A watcher on the

@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# codex-box: run OpenAI's Codex CLI in a `container` VM (podman on Linux)
+# confined to $PWD, with all permissions granted (the container is the sandbox).
+#
+# Unrelated to the rest of this repo: it talks to OpenAI as usual, the box is
+# only here for the sandboxing.
+#
+#   codex-box [codex args...]     run (builds the image on first use)
+#   codex-box --rebuild [args...] delete existing image, rebuild, then run (--clean* runs first)
+#   codex-box --build-only        (re)build the image and exit
+#   codex-box --ssh [args...]     forward your ssh-agent into the box, and pass the
+#                                 host's gh token along (same as CX_BOX_SSH=1)
+#   codex-box --docker [args...]  give the agent a Docker engine of its own, in
+#                                 the box's VM (same as CX_BOX_DOCKER=1); with
+#                                 --docker=host, the host's Docker / podman
+#   codex-box --host-port <port>  let the agent reach the host's 127.0.0.1:<port>
+#                                 (same as CX_BOX_HOST_PORT)
+#   codex-box --profile=NAME      read ~/.box.NAME.env (lines like
+#                                 `export SOME_VAR=SOME_VAL`) and pass its
+#                                 variables into the box (same as CX_BOX_PROFILE; or --profile NAME)
+#   codex-box --clean             drop the box's runtimes and caches, keep its login
+#   codex-box --clean-all         delete CX_BOX_HOME entirely (asks first)
+#   codex-box --clean-data        delete this profile and project's service data (asks first)
+#   codex-box --shell [args]      bash in the box instead of the agent, for debugging
+#
+# Codex's own flags and subcommands pass through (`codex-box exec "..."`,
+# `codex-box resume`). Two of its flags are also the box's, so for Codex's
+# own put them after `--`: `codex-box -- --search`, `codex-box -- --profile
+# NAME` (or its `-p NAME`).
+#
+# Requires: Apple Silicon, macOS 26, `container` CLI (brew install container),
+# or Linux with rootless podman (see tools/README.md), and agent-box-lib.bash
+# sitting next to this script.
+#
+# First run: sign in inside the box. With a ChatGPT plan,
+# `codex-box login --device-auth` (the browser login's localhost callback can't
+# reach the VM); with an API key, set OPENAI_API_KEY, or store it once with
+# `printenv OPENAI_API_KEY | codex-box login --with-api-key`. A login lands in
+# CX_BOX_HOME and is reused after that.
+#
+# CX_BOX_HOME is the box's entire /root, so anything the agent installs into the
+# home directory survives the container being thrown away: mise runtimes, gems,
+# ~/.npm, ~/.cargo, shell history. `mise use ruby@4.0.2 && bundle install` is a
+# one-off, not a per-launch cost. System packages (apt) are not covered — those
+# still belong in the image. --clean empties it again.
+#
+# Codex's home is CX_BOX_HOME/.codex: config.toml, auth.json, sessions, and the
+# global instructions in AGENTS.md.
+#
+# Language runtimes come from mise: its shims are on PATH, so a project's own
+# mise.toml applies in the non-interactive shells the agent runs commands in.
+# See tools/README.md for the customization options.
+#
+# Env knobs:
+#   CX_BOX_VERSION      npm version/tag of @openai/codex (default "latest")
+#   CX_BOX_HOME         host dir for the box's own Codex config/state (default ~/.codex-box)
+#   OPENAI_API_KEY      passed into the container if set, never written to disk
+#                       (and CODEX_API_KEY, Codex's own name for it)
+#   OPENAI_BASE_URL / OPENAI_ORGANIZATION / OPENAI_PROJECT  passed through if set
+#   CX_BOX_YOLO         0 to keep Codex's own sandbox and approval prompts
+#                       (default 1: sandbox_mode = "danger-full-access" and
+#                       approval_policy = "never" in config.toml; the VM is the
+#                       boundary, and Codex's sandbox has nothing to add in it)
+#   CX_BOX_TRUST        0 to stop pre-trusting $PWD (default 1:
+#                       projects."$PWD".trust_level = "trusted" in config.toml);
+#                       trust saved earlier stays until you edit it out
+#   CX_BOX_CPUS / CX_BOX_MEMORY  VM sizing (default 4 / 4G)
+#   CX_BOX_SSH          1: forward your ssh-agent into the box (container run --ssh)
+#                       and, so `gh` works too, pass `gh auth token` from the host
+#   CX_BOX_PROFILE      name of a profile: ~/.box.NAME.env is read and its
+#                       variables passed into the box (same as --profile NAME)
+#   CX_BOX_DOCKER       1: the box's own Docker engine, in its VM. host: your
+#                       host's, its socket bridged to a TCP port only this box
+#                       can reach (socat).
+#   CX_BOX_DOCKER_SOCK  path to the Docker socket (auto-detected; colima first)
+#   CX_BOX_HOST_PORT    host port(s) the box may reach (same as --host-port)
+#
+# Whatever the knobs, config.toml also gets check_for_update_on_startup = false
+# and [analytics] enabled = false (the version lives in the image, and only the
+# model API is needed). Only these keys and the knobs' are touched; the rest of
+# the file, comments included, stays as it is.
+set -euo pipefail
+
+BOX_IMAGE="codex-box"
+BOX_NAME_PREFIX="cx"
+BOX_ENV_PREFIX="CX_BOX"
+
+CX_VERSION="${CX_BOX_VERSION:-latest}"
+BOX_NPM_PKG="@openai/codex"
+BOX_NPM_TAG="$CX_VERSION"
+CX_BOX_HOME="${CX_BOX_HOME:-$HOME/.codex-box}"
+BOX_HOME="$CX_BOX_HOME"
+BOX_KEEP=(.codex)
+
+# ----------------------------------------------------------------- lib ------
+# agent-box-lib.bash sits next to this script. Symlinks are followed, so
+# `ln -s .../tools/codex-box ~/bin/codex-box` still finds it.
+self="${BASH_SOURCE[0]}"
+while [[ -L $self ]]; do
+  dir="$(cd -P "$(dirname "$self")" && pwd)"
+  self="$(readlink "$self")"
+  [[ $self == /* ]] || self="$dir/$self"
+done
+dir="$(cd -P "$(dirname "$self")" && pwd)"
+[[ -r "$dir/agent-box-lib.bash" ]] || {
+  echo "error: agent-box-lib.bash not found next to $dir/$(basename "$self")" >&2
+  exit 1
+}
+# shellcheck source=agent-box-lib.bash
+source "$dir/agent-box-lib.bash"
+
+# ---------------------------------------------------------------- flags -----
+box_parse_args "$@"
+set -- ${BOX_ARGS[@]+"${BOX_ARGS[@]}"}
+
+# ------------------------------------------------------------- helpers ------
+box_dockerfile_agent() {
+  cat <<EOF
+# The npm package is a node launcher for a native binary, which comes in its
+# own platform package (an optional dependency, so --omit=optional would lose it).
+RUN npm install -g @openai/codex@${CX_VERSION} \\
+ && npm cache clean --force
+
+# /root is the persisted mount, so Codex's own default location is already the
+# right one; set it explicitly so creds and history can't wander.
+ENV CODEX_HOME=/root/.codex
+
+ENTRYPOINT ["codex"]
+EOF
+}
+
+ensure_settings() {
+  # Sandbox and approvals via config.toml, not
+  # --dangerously-bypass-approvals-and-sandbox: that flag only exists on some
+  # subcommands, so it can't be put in front of whatever was asked for
+  # (`codex-box login` takes none). Also pre-trust $PWD: the box only ever sees
+  # the directory you launched it from, so the question is already answered by
+  # running codex-box there. And no update check or analytics: the version
+  # lives in the image, and only the model API is needed. Codex has no
+  # environment variables for these two, only config.toml.
+  #
+  # config.toml is Codex's and yours, so only these keys change, by editing
+  # their values in place rather than rewriting the file: comments, order, line
+  # endings and every other key stay as they were. Python's tomllib (3.11+) can
+  # only read TOML, so it checks the result: the managed keys hold what was
+  # meant and nothing else changed, or the file isn't written. A config.toml
+  # that already exists is only changed with tomllib there to check.
+  mkdir -p "$CX_BOX_HOME/.codex"
+  CX_BOX_YOLO="${CX_BOX_YOLO:-1}" CX_BOX_TRUST="${CX_BOX_TRUST:-1}" \
+    python3 - "$CX_BOX_HOME/.codex/config.toml" "$PWD" <<'PYEOF'
+import copy, json, os, re, shutil, sys
+from pathlib import Path
+
+path, cwd = Path(sys.argv[1]), sys.argv[2]
+text = path.read_bytes().decode("utf-8") if path.is_file() else ""
+eol = "\r\n" if "\r\n" in text else "\n"
+# split on \n only: str.splitlines would also split on \f, \x1c, U+2028, ...
+lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+
+def fail(msg):
+    sys.exit(f"error: left {path} alone: {msg}")
+
+
+def toml_str(s):
+    # a basic string, as Codex writes its own keys (JSON's escapes are TOML's,
+    # but JSON leaves DEL bare, which TOML doesn't allow)
+    return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def key_re(p):
+    """One key part, bare, "basic" or 'literal'."""
+    return r"(?:%s|%s|'%s')" % (re.escape(p), re.escape(toml_str(p)), re.escape(p))
+
+
+def header_re(*parts):
+    """A [table] header line for these key parts."""
+    return re.compile(r"^\s*\[\s*%s\s*\]\s*(?:#.*)?$" % r"\s*\.\s*".join(map(key_re, parts)))
+
+
+def span(table):
+    """Line range (start, end) of a table's own keys, or None if it has no
+    header; () is the root table, the lines before the first header."""
+    start = 0 if not table else None
+    head = header_re(*table) if table else None
+    for i, line in enumerate(lines):
+        if start is None:
+            if head.match(line):
+                start = i + 1
+        elif re.match(r"^\s*\[", line):
+            return start, i
+    return None if start is None else (start, len(lines))
+
+
+# a scalar value, as the box writes them: a string or a boolean
+VALUE = re.compile(r"""\s*("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|true|false)""")
+
+
+def find(table, key):
+    """(line, value start, value end) of key in table: in its own section, or
+    as a dotted key (analytics.enabled = ...) in the root one."""
+    for t, ks in ((table, [key]), ((), list(table) + [key])):
+        s = span(t)
+        k = re.compile(r"^\s*%s\s*=" % r"\s*\.\s*".join(map(key_re, ks)))
+        for i in range(*s) if s else ():
+            m = k.match(lines[i])
+            if m:
+                v = VALUE.match(lines[i], m.end())
+                return (i, m.end(), v.end() if v else m.end())
+        if not table:
+            break
+    return None
+
+
+def end_line():
+    # the last line gets its line ending before anything goes after it
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += eol
+
+
+def put(table, key, value):
+    at = find(table, key)
+    if at is not None:
+        # just the value: a comment after it stays
+        i, v, e = at
+        lines[i] = "%s %s%s" % (lines[i][:v], json.dumps(value), lines[i][e:])
+        return
+    if span(table) is None:
+        end_line()
+        if lines and lines[-1].strip():
+            lines.append(eol)
+        lines.append("[%s]%s" % (".".join(
+            p if re.fullmatch(r"[A-Za-z0-9_-]+", p) else toml_str(p) for p in table), eol))
+    want = "%s = %s%s" % (key, json.dumps(value), eol)
+    # after the table's last key, with a blank line before the next table
+    start, end = span(table)
+    at = end
+    while at > start and not lines[at - 1].strip():
+        at -= 1
+    if at == len(lines):
+        end_line()
+    lines[at:at] = [want, eol] if at == end < len(lines) else [want]
+
+
+def drop(table, key, value):
+    """Remove key if it still holds the box's value, as the box writes it:
+    Codex's own default comes back, and a value you wrote stays."""
+    at = find(table, key)
+    if at is not None:
+        i, v, e = at
+        if lines[i][v:e].strip() == json.dumps(value) and \
+                re.fullmatch(r"\s*(#.*)?", lines[i][e:]):
+            del lines[i]
+
+
+def get(doc, table, key):
+    for part in table + (key,):
+        doc = doc.get(part) if isinstance(doc, dict) else None
+    return doc
+
+
+def without(doc, managed):
+    """doc less the managed keys, and less the tables only they were in."""
+    doc = copy.deepcopy(doc)
+    for table, key in managed:
+        chain = [doc]
+        for part in table:
+            nxt = chain[-1].get(part) if isinstance(chain[-1], dict) else None
+            if not isinstance(nxt, dict):
+                break
+            chain.append(nxt)
+        else:
+            chain[-1].pop(key, None)
+            for parent, part in zip(reversed(chain[:-1]), reversed(table)):
+                if parent.get(part) == {}:
+                    del parent[part]
+    return doc
+
+
+before = None
+if tomllib is not None and text:
+    try:
+        before = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        # Codex will say so itself, and more helpfully
+        print(f"warning: {path} doesn't parse ({e}); not editing it", file=sys.stderr)
+        sys.exit(0)
+
+want = {((), "check_for_update_on_startup"): False, (("analytics",), "enabled"): False}
+yolo = {((), "sandbox_mode"): "danger-full-access", ((), "approval_policy"): "never"}
+if os.environ["CX_BOX_YOLO"] == "1":
+    want.update(yolo)
+else:
+    for (table, key), value in yolo.items():
+        drop(table, key, value)
+if os.environ["CX_BOX_TRUST"] == "1":
+    want[(("projects", cwd), "trust_level")] = "trusted"
+for (table, key), value in want.items():
+    # one that's set already, however it's written, is left as it is
+    if before is None or get(before, table, key) != value:
+        put(table, key, value)
+
+new = "".join(lines)
+if new == text:
+    sys.exit(0)
+if tomllib is None and text:
+    fail("changing an existing config.toml needs Python 3.11+ (tomllib) to\n"
+         "       check the result; install a newer python3, or set the keys there by hand")
+if tomllib is not None:
+    try:
+        after = tomllib.loads(new)
+    except tomllib.TOMLDecodeError as e:
+        fail(f"editing it line by line would break it\n       ({e});"
+             " set the box's keys there by hand, each table as a [section] of its own")
+    for (table, key), value in want.items():
+        if get(after, table, key) != value:
+            fail(f"couldn't set {'.'.join(table + (key,))} line by line;\n"
+                 f"       set it there by hand, to {json.dumps(value)}")
+    managed = list(want) + list(yolo)
+    if without(after, managed) != without(before or {}, managed):
+        fail("editing it line by line would change more than the box's keys\n"
+             "       (a multi-line string?); set them there by hand")
+# whole or not at all: a second launch, or Codex itself, may be writing it too
+tmp = path.with_name(path.name + ".codex-box-tmp")
+tmp.write_bytes(new.encode("utf-8"))
+if path.exists():
+    shutil.copymode(path, tmp)
+os.replace(tmp, path)
+PYEOF
+}
+
+# ---------------------------------------------------------------- main ------
+box_clean_or_exit
+
+box_require_runtime
+box_ensure_image "$REBUILD" "$BUILD_ONLY" "@openai/codex@$CX_VERSION"
+
+if [[ $BUILD_ONLY -eq 1 ]]; then
+  exit 0
+fi
+
+ensure_settings
+
+box_docker_bridge
+
+# Codex's sessions record their cwd, and the project is mounted at its Mac
+# path, so `codex-box resume` lists this project's own. The update check and
+# analytics are off in config.toml (ensure_settings), Codex having no
+# environment variables for them.
+# not exec: the socat trap must outlive codex
+box_run_args
+box_run "${BOX_RUN_ARGS[@]}" \
+  --env OPENAI_API_KEY \
+  --env CODEX_API_KEY \
+  --env OPENAI_BASE_URL \
+  --env OPENAI_ORGANIZATION \
+  --env OPENAI_PROJECT \
+  "$BOX_IMAGE" "$@"
