@@ -20,6 +20,7 @@
 #   BOX_KEEP         paths under BOX_HOME that `--clean` preserves, relative
 #                    (e.g. (.claude) — the logins and settings, not the runtimes)
 #   BOX_CAN_SYNC     optional: 1 if the box adds --sync / --sync-only (default 0)
+#   BOX_CAN_SERVE    optional: 1 if the box adds --serve / --stop (default 0)
 #   BOX_NPM_PKG      optional: the agent's npm package, and BOX_NPM_TAG the
 #                    version or tag it installs; a launch then warns when the
 #                    image is behind what the tag points to now
@@ -44,6 +45,9 @@
 # The tools next to this lib (box-gh-token, box-secret). The scripts source it
 # by its resolved path, so this is the real directory.
 BOX_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The box's name; box_run_args makes a per-run one unless the box set its own
+# after sourcing this (not from the environment).
+BOX_RUN_NAME=
 
 # The host runtime: Apple's `container` CLI on a Mac, rootless podman on Linux
 # (setup in tools/README.md).
@@ -119,6 +123,8 @@ box_parse_args() {
   CLEAN=
   SYNC=0
   SYNC_ONLY=0
+  # shellcheck disable=SC2034 # the box reads them (BOX_CAN_SERVE)
+  SERVE=0 STOP=0
   BOX_SHELL=0
   BOX_HOST_PORTS=()
 
@@ -238,6 +244,18 @@ box_parse_args() {
     --sync-only)
       [[ ${BOX_CAN_SYNC:-0} -eq 1 ]] || break
       SYNC_ONLY=1
+      shift
+      ;;
+    --serve)
+      [[ ${BOX_CAN_SERVE:-0} -eq 1 ]] || break
+      # shellcheck disable=SC2034
+      SERVE=1
+      shift
+      ;;
+    --stop)
+      [[ ${BOX_CAN_SERVE:-0} -eq 1 ]] || break
+      # shellcheck disable=SC2034
+      STOP=1
       shift
       ;;
     --)
@@ -2437,8 +2455,9 @@ box_run_args() {
 
   _box_home_check
   mkdir -p "$BOX_HOME"
-  # trailing '-' so GNU tr doesn't read "_.-\n" as a (reversed) range
-  BOX_RUN_NAME="$BOX_NAME_PREFIX-$(basename "$PWD" | tr -c 'a-zA-Z0-9_.\n-' '-')-$$"
+  # trailing '-' so GNU tr doesn't read "_.-\n" as a (reversed) range. A box
+  # with a name of its own (one served per project) sets BOX_RUN_NAME first.
+  BOX_RUN_NAME="${BOX_RUN_NAME:-$BOX_NAME_PREFIX-$(basename "$PWD" | tr -c 'a-zA-Z0-9_.\n-' '-')-$$}"
   BOX_RUN_ARGS=(
     -i --rm
     --name "$BOX_RUN_NAME"
