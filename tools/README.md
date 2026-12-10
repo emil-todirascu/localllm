@@ -478,7 +478,7 @@ telemetry, update checks (the version lives in the image) and catalog fetches.
 | box | sets |
 |---|---|
 | all boxes | `GH_NO_UPDATE_NOTIFIER=1`, `GH_NO_EXTENSION_UPDATE_NOTIFIER=1`, `NPM_CONFIG_UPDATE_NOTIFIER=false`, `DO_NOT_TRACK=1` |
-| `claude-box` | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `ENABLE_CLAUDEAI_MCP_SERVERS=false` |
+| `claude-box` | `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `DISABLE_BUG_COMMAND=1`, `ENABLE_CLAUDEAI_MCP_SERVERS=false` (not the umbrella `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which makes Claude refuse `/remote-control`) |
 | `codex-box` | `check_for_update_on_startup = false`, `[analytics] enabled = false` in its `config.toml` (Codex has no env vars for them) |
 | `agy-box` | `AGY_CLI_DISABLE_AUTO_UPDATE=true`; telemetry is an account setting, turn it off in `/config` |
 | `pi-box` | `PI_OFFLINE=1`; its packages are baked into the image (see below) |

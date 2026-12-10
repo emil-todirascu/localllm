@@ -308,7 +308,12 @@ wsl_note() {
   run_has --runtime crun
   run_has --entrypoint /usr/local/bin/box-entry
   run_has --env ANTHROPIC_CUSTOM_HEADERS
-  run_has --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  run_has --env DISABLE_AUTOUPDATER=1
+  run_has --env DISABLE_TELEMETRY=1
+  run_has --env DISABLE_ERROR_REPORTING=1
+  run_has --env DISABLE_BUG_COMMAND=1
+  # the umbrella variable makes Claude refuse /remote-control
+  [[ -z $(grep NONESSENTIAL "$FAKE_DIR/run.args") ]]
   run_has --env ENABLE_CLAUDEAI_MCP_SERVERS=false
   run_has --env GH_NO_UPDATE_NOTIFIER=1
   run_has --env GH_NO_EXTENSION_UPDATE_NOTIFIER=1

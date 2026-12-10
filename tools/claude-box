@@ -167,8 +167,11 @@ ensure_settings
 box_docker_bridge
 
 # Claude's per-project history is keyed by path, and the project is mounted at
-# its Mac path, so it stays separate per project. No telemetry, error reports
-# or update checks: the version lives in the image, and only the API is needed.
+# its Mac path, so it stays separate per project. No telemetry, error reports,
+# /bug reports or update checks: the version lives in the image, and only the
+# API is needed. Each is its own variable rather than
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, which turns all four off too but
+# also makes Claude refuse /remote-control.
 # not exec: the socat trap must outlive claude
 box_run_args
 box_run "${BOX_RUN_ARGS[@]}" \
@@ -178,6 +181,9 @@ box_run "${BOX_RUN_ARGS[@]}" \
   --env ANTHROPIC_CUSTOM_HEADERS \
   --env ANTHROPIC_MODEL \
   --env IS_SANDBOX=1 \
-  --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+  --env DISABLE_AUTOUPDATER=1 \
+  --env DISABLE_TELEMETRY=1 \
+  --env DISABLE_ERROR_REPORTING=1 \
+  --env DISABLE_BUG_COMMAND=1 \
   --env ENABLE_CLAUDEAI_MCP_SERVERS=false \
   "$BOX_IMAGE" "$@"
