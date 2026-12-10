@@ -1472,6 +1472,305 @@ TOML
   call_lacks "podman run"
 }
 
+# ------------------------------------------------------- codex-box --serve ----
+cx_serve_name() {
+  printf 'cx-serve-%s-%s' "$(basename "$PWD")" "$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)"
+}
+
+cx_serve_state() { printf '%s' "$XDG_STATE_HOME/agent-box/serve/$(cx_serve_name)"; }
+
+@test "codex --serve: flags that make no sense with it are refused, and nothing runs" {
+  local args
+  for args in "--serve exec hi" "--serve --stop" "--serve --shell" "--stop --shell" \
+    "--stop --rebuild" "--clean --serve" "--serve --build-only"; do
+    # shellcheck disable=SC2086 # split on purpose
+    cx_run $args
+    [[ $status -ne 0 && $output == *error:* ]]
+  done
+  cx_run --serve exec hi
+  [[ $output == *"takes no codex arguments (exec hi)"* ]]
+  [[ ! -e $FAKE_DIR/calls ]] || call_lacks "podman run"
+}
+
+@test "codex --serve: only codex-box takes it; another box hands it to its agent" {
+  export CL_BOX_RUNTIME=crun
+  run_box --serve
+  [[ $status -eq 0 ]]
+  run_has --serve
+}
+
+@test "lib: a BOX_RUN_NAME from the environment names no box" {
+  export CL_BOX_RUNTIME=crun BOX_RUN_NAME=fixed
+  run_box
+  [[ $status -eq 0 ]]
+  run_lacks fixed
+}
+
+@test "codex --serve: the box's launcher runs sshd under the project's fixed name" {
+  mkdir -p "$HOME/.ssh"
+  echo "ssh-ed25519 AAAAclient agent-box client" >"$HOME/.ssh/agent-box_ed25519.pub"
+  export OPENAI_API_KEY=sk-not-on-disk
+  _CX_BOX_SERVE_PORT=22123 cx_run --serve
+  [[ $status -eq 0 ]]
+  run_has --name "$(cx_serve_name)"
+  run_has --publish 127.0.0.1:22123:22
+  run_has --env BOX_SSHD_FROM=any
+  run_has --env "BOX_SSHD_AUTHORIZED_KEY=ssh-ed25519 AAAAclient agent-box client"
+  run_has --env OPENAI_API_KEY
+  run_has --entrypoint /usr/local/bin/box-entry
+  run_has codex-box bash
+  run_has --volume "$HOME/.codex-box:/root"
+  [[ -z $(grep -rl sk-not-on-disk "$FAKE_DIR/run.args" "$HOME") ]]
+  # box-sshd.sh rides along, as it is now
+  local sh
+  sh=$(sed -n 's/^BOX_SSHD_SH=//p' "$FAKE_DIR/run.args")
+  printf '%s' "$sh" | base64 -d | gzip -d | cmp - "$TOOLS/box-sshd.sh"
+  # the settings a normal launch makes
+  grep -qxF 'approval_policy = "never"' "$(cx_config)"
+  # and a normal launch keeps its per-run name
+  cx_run --shell -c true
+  [[ -z $(grep -x "$(cx_serve_name)" "$FAKE_DIR/run.args") ]]
+}
+
+@test "codex --serve: a box that never answers is stopped, its entry and port kept" {
+  command -v ssh-keygen >/dev/null || skip "no ssh-keygen"
+  cx_run --serve
+  [[ $status -ne 0 && $output == *"didn't answer on 127.0.0.1:"* ]]
+  [[ -f $HOME/.ssh/agent-box_ed25519 && -f $HOME/.codex-box/.box-sshd/ssh_host_ed25519_key ]]
+  grep -qxF "Host agentbox-work" "$HOME/.ssh/agent-box.config"
+  local port
+  port=$(awk '$1 == "Port" { print $2 }' "$HOME/.ssh/agent-box.config")
+  [[ $port -ge 22000 && $port -lt 23000 ]]
+  [[ ! -e $(cx_serve_state).pid ]]
+  # the next --serve keeps the port...
+  cx_run --serve
+  [[ $(awk '$1 == "Port" { print $2 }' "$HOME/.ssh/agent-box.config") == "$port" ]]
+  # ...unless something else holds it now
+  # (off bats' output, and in proxy.pids for teardown, so a failure can't
+  # leave it holding the run open)
+  python3 -c 'import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
+open(sys.argv[2], "w").write("up"); time.sleep(30)' "$port" "$BATS_TEST_TMPDIR/held" </dev/null >/dev/null 2>&1 &
+  echo $! >>"$FAKE_DIR/proxy.pids"
+  wait_for_file "$BATS_TEST_TMPDIR/held"
+  cx_run --serve
+  [[ $(awk '$1 == "Port" { print $2 }' "$HOME/.ssh/agent-box.config") != "$port" ]]
+}
+
+@test "codex --serve: a link the box left in its home is refused, not written through" {
+  command -v ssh-keygen >/dev/null || skip "no ssh-keygen"
+  local d="$HOME/.codex-box/.box-sshd" victim="$BATS_TEST_TMPDIR/victim"
+  mkdir -p "$d"
+  echo "keep me" >"$victim"
+  chmod 755 "$victim"
+  ln -s "$victim" "$d/ssh_host_ed25519_key.pub"
+  cx_run --serve
+  [[ $status -ne 0 && $output == *"isn't a plain file"* ]]
+  ln -sf "$victim" "$d/ssh_host_ed25519_key"
+  cx_run --serve
+  [[ $status -ne 0 && $output == *"isn't a plain file"* ]]
+  [[ $(cat "$victim") == "keep me" && -x $victim ]]
+  call_lacks "podman run"
+  # the whole directory, too
+  rm -r "$d"
+  mkdir "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$d"
+  cx_run --serve
+  [[ $status -ne 0 && $output == *"isn't a plain directory"* ]]
+  [[ -z $(ls -A "$BATS_TEST_TMPDIR/elsewhere") ]]
+}
+
+@test "codex --serve: a box already served is reported, not started again" {
+  touch "$FAKE_DIR/served"
+  cx_run --serve
+  [[ $status -eq 0 ]]
+  [[ $output == *"is served by $(cx_serve_name)"* ]]
+  [[ $output == *"started with other flags"* ]]
+  call_lacks "podman run"
+  call_lacks "podman build"
+  mkdir -p "$(dirname "$(cx_serve_state)")"
+  printf '%s\n' --no-proxy --serve >"$(cx_serve_state).args"
+  cx_run --serve
+  [[ $output != *"started with other flags"* ]]
+}
+
+@test "codex --stop: ends the served box's sshd, or says nothing is served" {
+  cx_run --stop
+  [[ $status -eq 0 && $output == *"nothing is served here"* ]]
+  call_lacks "podman exec"
+  touch "$FAKE_DIR/served"
+  cx_run --stop
+  [[ $status -eq 0 && $output == *"stopped $(cx_serve_name)"* ]]
+  call_has "podman exec $(cx_serve_name) pkill -TERM -x sshd"
+  call_lacks "podman stop"
+  [[ ! -e $FAKE_DIR/served ]]
+}
+
+@test "codex --stop: a launch still starting is ended, with what it started" {
+  mkdir -p "$(dirname "$(cx_serve_state)")"
+  # a launcher in a session of its own, with a child, as serve_start makes it
+  # (off bats' output, so a failure can't leave it holding the run open)
+  python3 -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash", "-c", "sleep 60 & exec -a codex-box-launcher sleep 60"])' \
+    </dev/null >/dev/null 2>&1 &
+  local pid=$! i
+  echo "$pid" >>"$FAKE_DIR/proxy.pids"
+  echo "$pid" >"$(cx_serve_state).pid"
+  for ((i = 0; i < 50; i++)); do
+    [[ $(ps -o command= -p "$pid") != codex-box-launcher* ]] || break
+    sleep 0.1
+  done
+  cx_run --serve
+  [[ $status -ne 0 && $output == *"still starting (pid $pid)"* ]]
+  cx_run --stop
+  [[ $status -eq 0 && $output == *"stopped $(cx_serve_name)"* ]]
+  ! kill -0 "$pid" 2>/dev/null
+  [[ -z $(pgrep -g "$pid" 2>/dev/null || ps -o pid= -g "$pid" 2>/dev/null) ]]
+  [[ ! -e $(cx_serve_state).pid ]]
+}
+
+@test "codex image: openssh-server, labeled, and box-sshd.sh left to the launch" {
+  cx_run --rebuild --build-only
+  [[ $status -eq 0 ]]
+  grep -qF 'openssh-server' "$FAKE_DIR/Dockerfile"
+  grep -qxF "LABEL codex-box.sshd=1" "$FAKE_DIR/Dockerfile"
+  [[ -z $(grep "/usr/local/bin/box-sshd\|agent-box.sshd" "$FAKE_DIR/Dockerfile") ]]
+}
+
+@test "box-sshd: the shells' environment is the box's, quoted, without its plumbing" {
+  /usr/bin/python3 -c '' 2>/dev/null || skip "no /usr/bin/python3"
+  local f="$BATS_TEST_TMPDIR/box-env" odd=$'it\'s "$HOME" `x`\nline 2'
+  ODD=$odd BOX_SSHD_AUTHORIZED_KEY=k BOX_SSHD_SH=s BOX_DIND_SH=d \
+    bash "$TOOLS/box-sshd.sh" --print-env >"$f"
+  [[ $(env -i /bin/bash -c '. "$1"; printf %s "$ODD"' _ "$f") == "$odd" ]]
+  [[ $(env -i /bin/bash -c '. "$1"; echo "$BOX_SERVE_ENV $BOX_SERVE_DIR"' _ "$f") == "1 $PWD" ]]
+  [[ -z $(grep -E '^export (HOME|BOX_SSHD_AUTHORIZED_KEY|BOX_SSHD_SH|BOX_DIND_SH)=' "$f") ]]
+}
+
+@test "box-sshd: accepts the box's gateway, or what BOX_SSHD_FROM says" {
+  printf 'Iface\tDestination\tGateway\tFlags\neth0\t0041A8C0\t00000000\t0001\neth0\t00000000\t0141A8C0\t0003\n' \
+    >"$BATS_TEST_TMPDIR/route"
+  [[ $(BOX_SSHD_ROUTE="$BATS_TEST_TMPDIR/route" bash "$TOOLS/box-sshd.sh" --print-from) == 192.168.65.1 ]]
+  [[ $(BOX_SSHD_FROM=any bash "$TOOLS/box-sshd.sh" --print-from) == any ]]
+  head -2 "$BATS_TEST_TMPDIR/route" >"$BATS_TEST_TMPDIR/noroute"
+  run env BOX_SSHD_ROUTE="$BATS_TEST_TMPDIR/noroute" bash "$TOOLS/box-sshd.sh" --print-from
+  [[ $status -ne 0 && $output == *"no default gateway"* ]]
+}
+
+# box-ssh-config, against an ~/.ssh of the test's own
+ssh_cfg() { SSH_DIR="$BATS_TEST_TMPDIR/ssh" "$TOOLS/box-ssh-config" "$@"; }
+
+ssh_cfg_setup() {
+  mkdir -p "$BATS_TEST_TMPDIR/ssh"
+  echo "ssh-ed25519 AAAAhost codex-box host" >"$BATS_TEST_TMPDIR/hostkey.pub"
+}
+
+@test "ssh config: an entry for the project, and one Include on top of the user's config" {
+  ssh_cfg_setup
+  local s="$BATS_TEST_TMPDIR/ssh"
+  printf 'Host *\n    ForwardAgent yes\n' >"$s/config"
+  chmod 640 "$s/config"
+  [[ $(ssh_cfg lookup /p/app agentbox-app) == "agentbox-app -" ]]
+  [[ $(ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k") == agentbox-app ]]
+  [[ $(head -3 "$s/config") == "# Served agent boxes (codex-box --serve). Keep this above any Host or
+# Match line: there it would only apply inside that block.
+Include agent-box.config" ]]
+  [[ $(tail -2 "$s/config") == $'Host *\n    ForwardAgent yes' ]]
+  [[ $(stat -c %a "$s/config" 2>/dev/null || stat -f %Lp "$s/config") == 640 ]]
+  local want
+  for want in "# agent-box served project: /p/app" "Host agentbox-app" "    Port 22001" \
+    "    HostName 127.0.0.1" "    ForwardAgent no" "    StrictHostKeyChecking yes" \
+    "    ProxyJump none" "    ProxyCommand none"; do
+    grep -qxF "$want" "$s/agent-box.config"
+  done
+  [[ $(cat "$s/agent-box.known_hosts") == "agentbox-app ssh-ed25519 AAAAhost" ]]
+  [[ $(ssh_cfg lookup /p/app agentbox-app) == "agentbox-app 22001" ]]
+  # a second write adds no second Include
+  ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $(grep -c '^Include agent-box.config$' "$s/config") == 1 ]]
+}
+
+@test "ssh config: a rewrite replaces the project's block, and keeps the others" {
+  ssh_cfg_setup
+  local s="$BATS_TEST_TMPDIR/ssh" other
+  ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  # another project of the same name gets an alias of its own, and can't take
+  # the first one's port
+  run ssh_cfg write /q/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $status -ne 0 && $output == *"another project's"* ]]
+  other=$(ssh_cfg write /q/app agentbox-app 22002 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k")
+  [[ $other == agentbox-app-* ]]
+  echo "ssh-ed25519 AAAAnew codex-box host" >"$BATS_TEST_TMPDIR/hostkey.pub"
+  ssh_cfg write /p/app agentbox-app 22003 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $(grep -c '^Host ' "$s/agent-box.config") == 2 ]]
+  [[ $(ssh_cfg lookup /p/app agentbox-app) == "agentbox-app 22003" ]]
+  [[ $(ssh_cfg lookup /q/app agentbox-app) == "$other 22002" ]]
+  [[ " $(ssh_cfg ports) " == *" 22003 "* && " $(ssh_cfg ports) " == *" 22002 "* ]]
+  [[ -z $(grep 22001 "$s/agent-box.config") ]]
+  grep -qxF "agentbox-app ssh-ed25519 AAAAnew" "$s/agent-box.known_hosts"
+  grep -qxF "$other ssh-ed25519 AAAAhost" "$s/agent-box.known_hosts"
+  [[ $(wc -l <"$s/agent-box.known_hosts") -eq 2 ]]
+}
+
+@test "ssh config: two writes at once both land" {
+  ssh_cfg_setup
+  local i
+  for i in 1 2 3 4 5 6; do
+    ssh_cfg write "/p/app$i" "agentbox-app$i" "2200$i" "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k" >/dev/null &
+  done
+  wait
+  [[ $(grep -c '^Host ' "$BATS_TEST_TMPDIR/ssh/agent-box.config") == 6 ]]
+  [[ $(wc -l <"$BATS_TEST_TMPDIR/ssh/agent-box.known_hosts") -eq 6 ]]
+}
+
+@test "ssh config: a linked config is written through, a CRLF one keeps CRLF" {
+  ssh_cfg_setup
+  local s="$BATS_TEST_TMPDIR/ssh"
+  printf 'Host x\r\n    User me\r\n' >"$BATS_TEST_TMPDIR/dotfile"
+  ln -s "$BATS_TEST_TMPDIR/dotfile" "$s/config"
+  ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ -L $s/config ]]
+  [[ $(head -3 "$BATS_TEST_TMPDIR/dotfile" | tail -1) == $'Include agent-box.config\r' ]]
+  [[ -z $(grep -v $'\r$' "$BATS_TEST_TMPDIR/dotfile") ]]
+}
+
+@test "ssh config: the user's own Include counts only above every Host and Match" {
+  ssh_cfg_setup
+  local s="$BATS_TEST_TMPDIR/ssh"
+  # on top (by any path): theirs, and enough
+  printf 'Include ~/.ssh/agent-box.config\n\nHost y\n' >"$s/config"
+  ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $(cat "$s/config") == $'Include ~/.ssh/agent-box.config\n\nHost y' ]]
+  # inside a Host block it only applies there, so ours goes on top
+  printf 'Host y\n    Include ~/.ssh/agent-box.config\n' >"$s/config"
+  ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $(sed -n 3p "$s/config") == "Include agent-box.config" ]]
+  [[ $(tail -2 "$s/config") == $'Host y\n    Include ~/.ssh/agent-box.config' ]]
+}
+
+@test "ssh config: an unwritable config gets the Include line to add by hand" {
+  ssh_cfg_setup
+  mkdir -p "$BATS_TEST_TMPDIR/ro"
+  printf 'Host x\n' >"$BATS_TEST_TMPDIR/ro/config"
+  chmod 555 "$BATS_TEST_TMPDIR/ro"
+  ln -s "$BATS_TEST_TMPDIR/ro/config" "$BATS_TEST_TMPDIR/ssh/config"
+  run ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  chmod 755 "$BATS_TEST_TMPDIR/ro"
+  [[ $(id -u) -ne 0 ]] || skip "root writes anywhere"
+  [[ $status -eq 0 && $output == *"add this line at its top yourself"* ]]
+  grep -qxF "Host agentbox-app" "$BATS_TEST_TMPDIR/ssh/agent-box.config"
+  [[ $(cat "$BATS_TEST_TMPDIR/ro/config") == "Host x" ]]
+}
+
+@test "ssh config: a bad port or a missing host key writes nothing" {
+  ssh_cfg_setup
+  run ssh_cfg write /p/app agentbox-app 5x "$BATS_TEST_TMPDIR/hostkey.pub" "~/.ssh/k"
+  [[ $status -ne 0 ]]
+  run ssh_cfg write /p/app agentbox-app 22001 "$BATS_TEST_TMPDIR/nope.pub" "~/.ssh/k"
+  [[ $status -ne 0 && $output == *"no public key"* ]]
+  [[ ! -e $BATS_TEST_TMPDIR/ssh/config && ! -e $BATS_TEST_TMPDIR/ssh/agent-box.config ]]
+  [[ ! -e $BATS_TEST_TMPDIR/ssh/agent-box.known_hosts ]]
+}
+
 # -------------------------------------------------------------------- wt -----
 @test "wt: add, merge and rm under <parent>/<WT_DIR>/<project>/<slug>" {
   cd "$BATS_TEST_TMPDIR"

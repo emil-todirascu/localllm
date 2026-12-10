@@ -22,6 +22,10 @@
 #   codex-box --clean-all         delete CX_BOX_HOME entirely (asks first)
 #   codex-box --clean-data        delete this profile and project's service data (asks first)
 #   codex-box --shell [args]      bash in the box instead of the agent, for debugging
+#   codex-box --serve             keep this project's box running in the background
+#                                 with sshd instead of codex, for the Codex app's SSH
+#                                 remote projects; prints the host to pick (see below)
+#   codex-box --stop              stop this project's served box
 #
 # Codex's own flags and subcommands pass through (`codex-box exec "..."`,
 # `codex-box resume`). Two of its flags are also the box's, so for Codex's
@@ -46,6 +50,22 @@
 #
 # Codex's home is CX_BOX_HOME/.codex: config.toml, auth.json, sessions, and the
 # global instructions in AGENTS.md.
+#
+# --serve: the Codex desktop app (Settings > Connections, SSH) runs Codex in the
+# box, for one project, with the isolation of a normal launch. The box runs
+# sshd instead of codex, reachable from this Mac only: a relay on 127.0.0.1
+# (podman: a port published there), and inside the box only from the host's
+# own address. Key login as root only, with a key made once
+# (~/.ssh/agent-box_ed25519); the host key is kept in CX_BOX_HOME/.box-sshd.
+# Each project gets a Host entry (agentbox-<dir>) in ~/.ssh/agent-box.config,
+# which one `Include` at the top of ~/.ssh/config reads; nothing else there is
+# changed. SSH login shells get the environment a normal launch gives codex
+# (PATH with mise's shims, CODEX_HOME, the --env values, pass-through keys,
+# which stay in the box's RAM). One served box per project directory, named
+# cx-serve-<dir>-<checksum>; the other flags (--profile, --no-proxy, ...) apply
+# to it as to a normal launch. Its launcher logs to
+# ~/.local/state/agent-box/serve/<name>.log, beside its PID, which --stop uses
+# to end a launch still starting.
 #
 # Language runtimes come from mise: its shims are on PATH, so a project's own
 # mise.toml applies in the non-interactive shells the agent runs commands in.
@@ -90,7 +110,8 @@ BOX_NPM_PKG="@openai/codex"
 BOX_NPM_TAG="$CX_VERSION"
 CX_BOX_HOME="${CX_BOX_HOME:-$HOME/.codex-box}"
 BOX_HOME="$CX_BOX_HOME"
-BOX_KEEP=(.codex)
+BOX_KEEP=(.codex .box-sshd)
+BOX_CAN_SERVE=1
 
 # ----------------------------------------------------------------- lib ------
 # agent-box-lib.bash sits next to this script. Symlinks are followed, so
@@ -110,6 +131,7 @@ dir="$(cd -P "$(dirname "$self")" && pwd)"
 source "$dir/agent-box-lib.bash"
 
 # ---------------------------------------------------------------- flags -----
+CX_ARGV=("$@") # --serve starts its box from a launcher of its own, with these
 box_parse_args "$@"
 set -- ${BOX_ARGS[@]+"${BOX_ARGS[@]}"}
 
@@ -124,6 +146,13 @@ RUN npm install -g @openai/codex@${CX_VERSION} \\
 # /root is the persisted mount, so Codex's own default location is already the
 # right one; set it explicitly so creds and history can't wander.
 ENV CODEX_HOME=/root/.codex
+
+# --serve: sshd, which box-sshd.sh (handed over at launch) runs in place of
+# codex. The host keys the package makes go; the box uses the one in its home.
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends openssh-server \\
+ && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
+LABEL codex-box.sshd=1
 
 ENTRYPOINT ["codex"]
 EOF
@@ -334,8 +363,316 @@ os.replace(tmp, path)
 PYEOF
 }
 
+# ------------------------------------------------------------- --serve ------
+SERVE_SSH="$HOME/.ssh"
+SERVE_KEY="$SERVE_SSH/agent-box_ed25519"
+SERVE_HOST_KEY="$CX_BOX_HOME/.box-sshd/ssh_host_ed25519_key"
+# the launcher's PID, the flags it was given, and the box's output
+SERVE_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-box/serve"
+# Below every OS's ephemeral range (so an outgoing connection never holds one)
+# and clear of the lib's bridge ports: first port, count.
+SERVE_PORTS=(22000 1000)
+
+# This project's served box: the library's per-project naming (the directory's
+# name and its path's checksum), as the box is the directory's mount.
+serve_name() {
+  printf '%s-serve-%s-%s' "$BOX_NAME_PREFIX" \
+    "$(basename "$PWD" | tr -c 'a-zA-Z0-9_.\n-' '-')" "$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)"
+}
+
+serve_running() {
+  if [[ ${BOX_CTR[0]} == podman ]]; then
+    [[ $(podman container inspect --format '{{.State.Running}}' "$1" 2>/dev/null) == true ]]
+  else
+    container ls 2>/dev/null | awk -v n="$1" '$1 == n && $5 == "running" { f = 1 } END { exit !f }'
+  fi
+}
+
+# The PID of this project's launcher, while it runs. It leads a process group
+# of its own (setsid), so a kill of the group takes what it started with it.
+serve_launcher() {
+  local pid=
+  read -r pid 2>/dev/null <"$SERVE_STATE/$(serve_name).pid" || :
+  [[ $pid =~ ^[0-9]+$ && $(ps -o command= -p "$pid" 2>/dev/null) == *codex-box* ]] || return 1
+  echo "$pid"
+}
+
+# A login to ALIAS with the served key that finds the pinned host key: the
+# relay and a served box's sshd, not just anything on the port. (Every project
+# shares the host key, so this can't tell one served box from another.)
+serve_ssh_ok() {
+  ssh -F "$SERVE_SSH/agent-box.config" -o BatchMode=yes -o ConnectTimeout=3 \
+    -o LogLevel=ERROR "$1" true </dev/null >/dev/null 2>&1
+}
+
+# Free on 127.0.0.1: a bind succeeds (a connect would miss a port held by an
+# outgoing connection, or by a listener that doesn't answer), with reuseaddr as
+# the relay binds, so the last relay's closed connections don't count. A Mac
+# lets that bind past a listener on all addresses, so netstat is asked too.
+serve_port_free() {
+  [[ ${BOX_CTR[0]} == podman || " $(_box_listening) " != *" $1 "* ]] &&
+    python3 -c 'import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)' "$1" 2>/dev/null
+}
+
+serve_free_port() {
+  local used p i off
+  used=" $("$BOX_LIB_DIR/box-ssh-config" ports) "
+  [[ ${BOX_CTR[0]} == podman ]] || used+="$(_box_listening) "
+  off=$((RANDOM % SERVE_PORTS[1]))
+  for ((i = 0; i < SERVE_PORTS[1]; i++)); do
+    p=$((SERVE_PORTS[0] + (off + i) % SERVE_PORTS[1]))
+    [[ $used == *" $p "* ]] && continue
+    serve_port_free "$p" || continue
+    echo "$p"
+    return 0
+  done
+  echo "error: --serve: no free port in ${SERVE_PORTS[0]}-$((SERVE_PORTS[0] + SERVE_PORTS[1] - 1)) on 127.0.0.1" >&2
+  exit 1
+}
+
+# The client key, made once; the box's host key, kept in its home.
+serve_keys() {
+  (umask 077 && mkdir -p "$SERVE_SSH")
+  [[ -f $SERVE_KEY ]] || {
+    ssh-keygen -q -t ed25519 -N '' -C "agent-box client" -f "$SERVE_KEY"
+    echo "==> --serve: made $SERVE_KEY, the key served boxes accept" >&2
+  }
+  # The box home is every box's /root, so the agent can leave a link here to a
+  # file on this Mac, for ssh-keygen or chmod to write through. Only plain
+  # files are used, and a new key is made elsewhere and renamed into place
+  # (a rename replaces a link rather than following it).
+  local d f tmp
+  d="$(dirname "$SERVE_HOST_KEY")"
+  [[ ! -L $d && (! -e $d || -d $d) ]] ||
+    serve_refuse "$d isn't a plain directory; remove it, then --serve again"
+  for f in "$SERVE_HOST_KEY" "$SERVE_HOST_KEY.pub"; do
+    [[ ! -L $f && (! -e $f || -f $f) ]] ||
+      serve_refuse "$f isn't a plain file; remove it, then --serve again"
+  done
+  if [[ ! -f $SERVE_HOST_KEY || ! -f $SERVE_HOST_KEY.pub ]]; then
+    (umask 077 && mkdir -p "$d")
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/agent-box-hostkey.XXXXXX")"
+    ssh-keygen -q -t ed25519 -N '' -C "codex-box host" -f "$tmp/key"
+    mv -f "$tmp/key" "$SERVE_HOST_KEY"
+    mv -f "$tmp/key.pub" "$SERVE_HOST_KEY.pub"
+    rmdir "$tmp"
+  fi
+  chmod 600 "$SERVE_HOST_KEY"
+}
+
+serve_info() {
+  local alias=$1
+  cat >&2 <<EOF
+==> $PWD is served by $(serve_name)
+    Codex app: Settings > Connections, add or enable "$alias", then pick the
+               project folder $PWD
+    shell:     ssh $alias
+    stop:      codex-box --stop   (here)
+EOF
+}
+
+# Mac: relay 127.0.0.1:PORT to the box's sshd once the box has an address, for
+# as long as this launcher lives (as _box_mac_forwards does the other way).
+serve_relay() {
+  local name=$1 port=$2 pids watcher
+  pids="$(mktemp "${TMPDIR:-/tmp}/agent-box-serve.XXXXXX")"
+  (
+    for ((i = 0; i < 1200; i++)); do
+      ip="$(container ls 2>/dev/null | awk -v n="$name" \
+        '$1 == n && $5 == "running" && $6 ~ /^[0-9.]+\// { sub(/\/.*/, "", $6); print $6 }')"
+      [[ -z $ip ]] || break
+      sleep 0.1
+    done
+    [[ -n $ip ]] || {
+      echo "warning: $name showed no IP in \`container ls\` for 2 minutes; nothing relays to its sshd" >&2
+      exit 1
+    }
+    sh -c 'echo $$ >>"$0"; exec "$@"' "$pids" \
+      socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "TCP:$ip:22" 2> >(_box_socat_to) &
+  ) &
+  watcher=$!
+  disown "$watcher"
+  _box_at_exit "kill -9 $watcher 2>/dev/null; sleep 0.1; kill -9 \$(cat '$pids') 2>/dev/null; rm -f '$pids'"
+}
+
+# The served box's own launcher, started by serve_start: the normal launch,
+# with sshd for codex, under the project's fixed name.
+serve_launch() {
+  local port=$_CX_BOX_SERVE_PORT extra=()
+  ensure_settings
+  box_docker_bridge
+  BOX_RUN_NAME="$(serve_name)"
+  box_run_args
+  if [[ ${BOX_CTR[0]} == podman ]]; then
+    # published on the host's loopback only; rootless podman's own addresses
+    # aren't reachable from elsewhere
+    extra=(--publish "127.0.0.1:$port:22" --env BOX_SSHD_FROM=any)
+  else
+    # `container run --publish` takes the port but resets every connection
+    # (container 1.7.1), so a relay of our own
+    serve_relay "$BOX_RUN_NAME" "$port"
+  fi
+  # box-sshd.sh goes in with the launch, not the image: the generated
+  # Dockerfile has a size limit on a Mac, and an edit needs no rebuild.
+  # shellcheck disable=SC2016 # expanded in the box
+  box_run "${BOX_RUN_ARGS[@]}" \
+    --env OPENAI_API_KEY \
+    --env CODEX_API_KEY \
+    --env OPENAI_BASE_URL \
+    --env OPENAI_ORGANIZATION \
+    --env OPENAI_PROJECT \
+    --env "BOX_SSHD_AUTHORIZED_KEY=$(cat "$SERVE_KEY.pub")" \
+    --env "BOX_SSHD_SH=$(gzip -9nc <"$BOX_LIB_DIR/box-sshd.sh" | base64 | tr -d '\n')" \
+    ${extra[@]+"${extra[@]}"} \
+    --entrypoint /usr/local/bin/box-entry \
+    "$BOX_IMAGE" bash -c 'printf %s "$BOX_SSHD_SH" | base64 -d | gzip -d >/tmp/box-sshd && exec bash /tmp/box-sshd'
+}
+
+# The flags a launch was given, one per line, to tell a different --serve
+serve_args() { printf '%s\n' ${CX_ARGV[@]+"${CX_ARGV[@]}"}; }
+
+serve_start() {
+  local name alias port log tty_dev pid tailer i ok=0
+  name="$(serve_name)"
+  if serve_running "$name"; then
+    read -r alias port < <("$BOX_LIB_DIR/box-ssh-config" lookup "$PWD" "agentbox-$(basename "$PWD")")
+    serve_info "$alias"
+    [[ "$(serve_args)" == "$(cat "$SERVE_STATE/$name.args" 2>/dev/null)" ]] ||
+      echo "note: it was already running, started with other flags; to use these, --stop, then --serve" >&2
+    serve_ssh_ok "$alias" ||
+      echo "warning: it runs, but $alias doesn't answer; try --stop, then --serve" >&2
+    return 0
+  fi
+  if pid="$(serve_launcher)"; then
+    echo "error: a --serve of this project is still starting (pid $pid); wait for it, or --stop it" >&2
+    exit 1
+  fi
+  box_ensure_image "$REBUILD" 0 "@openai/codex@$CX_VERSION"
+  if [[ "$(_box_image_text_label codex-box.sshd)" != 1 ]]; then
+    echo "==> $BOX_IMAGE has no sshd yet; rebuilding" >&2
+    box_build_image "@openai/codex@$CX_VERSION"
+  fi
+  serve_keys
+  read -r alias port < <("$BOX_LIB_DIR/box-ssh-config" lookup "$PWD" "agentbox-$(basename "$PWD")")
+  # the same port each time, unless something else has taken it meanwhile (or
+  # it's from before SERVE_PORTS)
+  if [[ $port == - ]] || ((port < SERVE_PORTS[0] || port >= SERVE_PORTS[0] + SERVE_PORTS[1])) ||
+    ! serve_port_free "$port"; then
+    port="$(serve_free_port)"
+  fi
+  # shellcheck disable=SC2088 # for ssh to expand: the entry stays right if ~ moves
+  alias="$("$BOX_LIB_DIR/box-ssh-config" write "$PWD" "agentbox-$(basename "$PWD")" "$port" \
+    "$SERVE_HOST_KEY.pub" "~/.ssh/agent-box_ed25519")"
+
+  mkdir -p "$SERVE_STATE"
+  log="$SERVE_STATE/$name.log"
+  : >"$log"
+  serve_args >"$SERVE_STATE/$name.args"
+  # Its own session, so closing this terminal doesn't take it down. It can
+  # still ask (a launch from $HOME, a proxy config the box could write) on this
+  # terminal, and what it says shows here until the box answers.
+  tty_dev=/dev/null
+  [[ -t 0 ]] && tty_dev="$(tty)"
+  _CX_BOX_SERVE_PORT=$port BOX_TTY=$tty_dev \
+    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$BASH" "$self" ${CX_ARGV[@]+"${CX_ARGV[@]}"} </dev/null >>"$log" 2>&1 &
+  pid=$!
+  disown "$pid" # a --stop meanwhile ends it; no job report for that here
+  echo "$pid" >"$SERVE_STATE/$name.pid"
+  tail -n +1 -f "$log" >&2 &
+  tailer=$!
+  for ((i = 0; i < 360; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    serve_ssh_ok "$alias" && { ok=1; break; }
+    sleep 0.5
+  done
+  sleep 0.2
+  kill "$tailer" 2>/dev/null
+  wait "$tailer" 2>/dev/null || :
+  if [[ $ok -ne 1 ]]; then
+    echo "error: --serve: $alias didn't answer on 127.0.0.1:$port; its log: $log" >&2
+    serve_stop
+    exit 1
+  fi
+  serve_info "$alias"
+}
+
+# The box, and its launcher: sshd's end stops the box, and the launcher takes
+# down what it started (the relay, the proxy, a profile's services) on the way
+# out. A launcher still starting (in a hook, at a prompt) is ended with all it
+# started, so nothing comes up after this returns.
+serve_stop() {
+  local name pidf pid i
+  name="$(serve_name)"
+  pidf="$SERVE_STATE/$name.pid"
+  pid="$(serve_launcher)" || pid=
+  if [[ -z $pid ]] && ! serve_running "$name"; then
+    rm -f -- "$pidf"
+    echo "==> nothing is served here ($name isn't running)" >&2
+    return 0
+  fi
+  if serve_running "$name"; then
+    "${BOX_CTR[@]}" exec "$name" pkill -TERM -x sshd >/dev/null 2>&1 || :
+    for ((i = 0; i < 100; i++)); do
+      if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+        sleep 0.3
+        continue
+      fi
+      serve_running "$name" || break
+      sleep 0.3
+    done
+  fi
+  if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || :
+    for ((i = 0; i < 50; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || :
+  fi
+  ! serve_running "$name" || "${BOX_CTR[@]}" stop "$name" >/dev/null
+  rm -f -- "$pidf"
+  echo "==> stopped $name" >&2
+}
+
+serve_refuse() {
+  echo "error: $1" >&2
+  exit 1
+}
+
+if [[ $SERVE -eq 1 || $STOP -eq 1 ]]; then
+  [[ $SERVE -eq 0 || $STOP -eq 0 ]] || serve_refuse "--serve and --stop don't go together"
+  [[ $BOX_SHELL -eq 0 ]] || serve_refuse "--shell doesn't go with --serve or --stop"
+  [[ -z $CLEAN ]] || serve_refuse "--clean* doesn't go with --serve or --stop; run it on its own"
+  [[ $BUILD_ONLY -eq 0 ]] || serve_refuse "--build-only doesn't go with --serve or --stop"
+  [[ $STOP -eq 0 || $REBUILD -eq 0 ]] || serve_refuse "--rebuild doesn't go with --stop"
+  [[ $# -eq 0 ]] || serve_refuse "a served box takes no codex arguments ($*): the app starts codex itself"
+fi
+
 # ---------------------------------------------------------------- main ------
 box_clean_or_exit
+
+if [[ $STOP -eq 1 ]]; then
+  box_require_runtime
+  serve_stop
+  exit 0
+fi
+if [[ $SERVE -eq 1 ]]; then
+  box_require_runtime
+  if [[ -n ${_CX_BOX_SERVE_PORT-} ]]; then
+    box_ensure_image 0 0
+    serve_launch
+  else
+    serve_start
+  fi
+  exit
+fi
 
 box_require_runtime
 box_ensure_image "$REBUILD" "$BUILD_ONLY" "@openai/codex@$CX_VERSION"

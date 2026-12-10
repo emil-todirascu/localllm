@@ -31,6 +31,16 @@ logs)
 network)
   # create/rm are recorded above; no other output needed.
   ;;
+container)
+  # A served box (codex-box --serve) runs while $FAKE_DIR/served exists.
+  if [[ $2 == inspect && $* == *State.Running* ]]; then
+    [[ -f $FAKE_DIR/served ]] && echo true || echo false
+  fi
+  ;;
+exec)
+  # --stop ends the served box's sshd, and with it the box
+  [[ $* != *pkill* ]] || rm -f "$FAKE_DIR/served"
+  ;;
 image)
   # the image exists; with --format, all labels as JSON, or one label by name.
   # FAKE_IMAGE_INSPECT_FAIL makes the inspect itself fail, like a transient

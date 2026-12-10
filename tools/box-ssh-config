@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""box-ssh-config: the SSH host entries for served boxes (codex-box --serve).
+
+The entries live in a file of their own, ~/.ssh/agent-box.config, one block per
+project, and a single `Include agent-box.config` at the top of ~/.ssh/config
+reads them. Nothing else in ~/.ssh/config is touched. The Include goes first
+because one below a Host or Match line would only apply inside that block, and
+because ssh takes the first value it sees: these entries' settings then win
+over a `Host *` further down (ForwardAgent yes, say).
+
+  box-ssh-config lookup PATH BASE      print "ALIAS PORT" for the project at
+                                       PATH: its entry's, or BASE (made unique)
+                                       and "-" for a new one
+  box-ssh-config ports                 print the ports the entries use
+  box-ssh-config write PATH BASE PORT HOSTKEY_PUB IDENTITY
+                                       write PATH's entry (its alias as lookup
+                                       gives it, which is printed), trust
+                                       HOSTKEY_PUB for it, and add the Include
+                                       if it's missing
+
+Entries trust exactly the box's host key (StrictHostKeyChecking yes, in a
+known_hosts file of their own), so the app's BatchMode connections never stop
+at a host-key question. Writes hold a lock, so two --serve at once can't lose
+each other's entry. SSH_DIR overrides ~/.ssh, for tests.
+"""
+import fcntl
+import hashlib
+import os
+import re
+import sys
+import tempfile
+
+SSH = os.environ.get("SSH_DIR") or os.path.join(os.path.expanduser("~"), ".ssh")
+CONF = os.path.join(SSH, "agent-box.config")
+KNOWN = os.path.join(SSH, "agent-box.known_hosts")
+USER_CONF = os.path.join(SSH, "config")
+LOCK = os.path.join(SSH, ".agent-box.lock")
+INCLUDE = "Include agent-box.config"
+MARK = "# agent-box served project: "
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write(path, text, mode=0o600):
+    """Whole or not at all, and through a symlink (dotfile managers link
+    ~/.ssh/config) rather than over it."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        pass
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".agent-box.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def blocks():
+    """{path: (alias, port)} from our own file, in its order."""
+    out = {}
+    cur = None
+    for line in read(CONF).splitlines():
+        if line.startswith(MARK):
+            cur = line[len(MARK):]
+            out[cur] = [None, None]
+        elif cur is not None:
+            m = re.match(r"\s*(Host|Port)\s+(\S+)\s*$", line, re.I)
+            if m:
+                out[cur][0 if m.group(1).lower() == "host" else 1] = m.group(2)
+    return {p: tuple(v) for p, v in out.items() if v[0]}
+
+
+def lookup(path, base):
+    have = blocks()
+    if path in have:
+        alias, port = have[path]
+        return alias, port or "-"
+    base = re.sub(r"[^A-Za-z0-9_.-]", "-", base)
+    taken = {a for a, _ in have.values()}
+    alias = base
+    if alias in taken:
+        alias = "%s-%s" % (base, hashlib.sha1(path.encode()).hexdigest()[:6])
+    return alias, "-"
+
+
+def block(alias, path, port, identity):
+    return "\n".join([
+        MARK + path,
+        "# (written by --serve; edits here are replaced)",
+        "Host " + alias,
+        "    HostName 127.0.0.1",
+        "    Port %s" % port,
+        "    User root",
+        "    IdentityFile " + identity,
+        "    IdentitiesOnly yes",
+        "    IdentityAgent none",
+        "    HostKeyAlias " + alias,
+        "    UserKnownHostsFile ~/.ssh/agent-box.known_hosts",
+        "    StrictHostKeyChecking yes",
+        "    ForwardAgent no",
+        "    ForwardX11 no",
+        "    ProxyJump none",
+        "    ProxyCommand none",
+        "    PermitLocalCommand no",
+        "",
+    ])
+
+
+def top_include(text):
+    """An Include of our file that applies to every host: one before the first
+    Host or Match line (below one, it applies only inside that block)."""
+    for line in text.splitlines():
+        if re.match(r"\s*(Host|Match)\b", line, re.I):
+            return False
+        if re.match(r"\s*Include\s+(\S*/)?agent-box\.config\s*$", line, re.I):
+            return True
+    return False
+
+
+def write_entry(path, base, port, hostkey_pub, identity):
+    if not re.fullmatch(r"\d+", port):
+        sys.exit("box-ssh-config: bad port %r" % port)
+    if "\n" in path:
+        sys.exit("box-ssh-config: a project path with a newline can't be served")
+    key = " ".join(read(hostkey_pub).split()[:2])
+    if not key.startswith("ssh-"):
+        sys.exit("box-ssh-config: no public key in %s" % hostkey_pub)
+    os.makedirs(SSH, mode=0o700, exist_ok=True)
+    with open(LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        alias, _ = lookup(path, base)
+        if any(p == port and q != path for q, (_, p) in blocks().items()):
+            sys.exit("box-ssh-config: port %s is another project's" % port)
+
+        # our file: every other project's block as it was, this one's replaced
+        text = read(CONF)
+        parts = re.split(r"(?m)^(?=%s)" % re.escape(MARK), text)
+        head = parts[0] if parts and not parts[0].startswith(MARK) else ""
+        kept = [p for p in parts if p.startswith(MARK) and p.splitlines()[0][len(MARK):] != path]
+        if not head:
+            head = ("# Hosts for served agent boxes (codex-box --serve), read through the\n"
+                    "# Include at the top of ~/.ssh/config. Each block is rewritten by --serve.\n\n")
+        body = "".join(p if p.endswith("\n\n") else p.rstrip("\n") + "\n\n" for p in kept)
+        write(CONF, head + body + block(alias, path, port, identity))
+
+        lines = [l for l in read(KNOWN).splitlines() if l.split(" ", 1)[0] != alias]
+        write(KNOWN, "\n".join(lines + ["%s %s" % (alias, key)]) + "\n", 0o644)
+    print(alias)
+
+    try:
+        user = read(USER_CONF)
+        if not top_include(user):
+            nl = "\r\n" if "\r\n" in user else "\n"
+            write(USER_CONF, nl.join([
+                "# Served agent boxes (codex-box --serve). Keep this above any Host or",
+                "# Match line: there it would only apply inside that block.",
+                INCLUDE, "", ""]) + user)
+    except (OSError, UnicodeError) as e:
+        print("box-ssh-config: couldn't add the Include to %s (%s); add this line at its "
+              "top yourself:\n    %s" % (USER_CONF, e, INCLUDE), file=sys.stderr)
+
+
+def main(argv):
+    if argv[:1] == ["lookup"] and len(argv) == 3:
+        print(*lookup(argv[1], argv[2]))
+    elif argv == ["ports"]:
+        print(" ".join(p for _, p in blocks().values() if p))
+    elif argv[:1] == ["write"] and len(argv) == 6:
+        write_entry(*argv[1:])
+    else:
+        sys.exit(__doc__.split("\n\n")[2])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

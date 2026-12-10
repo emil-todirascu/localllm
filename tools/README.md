@@ -36,7 +36,7 @@ Three tiers, and everything here follows one of them:
   their homes (`~/.claude-box`, `~/.pi-box`, ...), their env knobs
   (`CL_BOX_*`, `PI_BOX_*`, ...), their image labels (`opencode-box.plugins`).
 - `box-*` — shared machinery: `box-proxy`, `box-secret`, `box-gh-token`,
-  `box-bind0.so`, `box-dind.sh`, the `box_*` functions in `agent-box-lib.bash`, and the
+  `box-bind0.so`, `box-dind.sh`, `box-sshd.sh`, `box-ssh-config`, the `box_*` functions in `agent-box-lib.bash`, and the
   `~/.box.<profile>.env` / `.dockerfile` / `.proxy.json` / `.up` / `.down`
   config files (dots separate the profile name from the file kind).
 - `agent-box` — the family as a whole: the lib's filename, the XDG dirs
@@ -323,7 +323,7 @@ does not (it writes to `/usr`).
 | box | home | `--clean` keeps |
 |---|---|---|
 | `claude-box` | `~/.claude-box` | `.claude/` |
-| `codex-box` | `~/.codex-box` | `.codex/` |
+| `codex-box` | `~/.codex-box` | `.codex/`, `.box-sshd/` (a served box's host key) |
 | `agy-box` | `~/.agy-box` | `.gemini/` |
 | `pi-box` | `~/.pi-box` | `.pi/` |
 | `opencode-box` | `~/.opencode-box` | `.config/opencode/`, `.local/share/opencode/`, `.local/state/opencode/` |
@@ -433,8 +433,9 @@ Shared: `--rebuild`, `--build-only`, `--ssh`, `--gh[=host]`, `--docker[=host]`,
 `--gpu[=NODES]`,
 `--search`, `--profile NAME`, `--clean`,
 `--clean-all`, `--clean-data`, `--shell`. pi-box, opencode-box and ocr-box add `--sync` /
-`--sync-only` to refresh the model list from the server. Everything else goes
-to the agent.
+`--sync-only` to refresh the model list from the server. codex-box adds
+`--serve` / `--stop`; see [Codex app over SSH](#codex-app-over-ssh). Everything
+else goes to the agent.
 
 - `--host-port <port>` lets the box reach just that port on the host's loopback;
   see [Reaching the host](#reaching-the-host).
@@ -458,6 +459,54 @@ to the agent.
   agent's own major version bump (OpenCode 1.x → 2.0 changed the plugin and
   config formats) is one command — `opencode-box --clean-all --rebuild`, which
   seeds a fresh config on the way up.
+
+## Codex app over SSH
+
+The Codex desktop app can run Codex on an SSH host (Settings > Connections).
+`codex-box --serve` makes this project's box that host:
+
+```sh
+cd ~/code/app
+codex-box --serve      # starts it in the background; prints the host alias
+ssh agentbox-app 'bash -lc "codex login status; pwd"'   # optional check
+codex-box --stop       # stops it
+```
+
+Then, in the app: Settings > Connections, turn on `agentbox-app` (the app lists
+the hosts in `~/.ssh/config` and what it includes), and open the project
+folder it printed — the same path as on the Mac, since the box mounts the
+project where it is. Run `--serve` again whenever the box has stopped (a
+reboot, `--stop`); a second `--serve` while it runs just prints the details
+(and says so if you gave it other flags: those need a `--stop` first). `--stop`
+also ends a `--serve` that is still starting.
+
+- One served box per project directory (or worktree), named
+  `cx-serve-<dir>-<checksum>`, with the same mounts, home, settings and other
+  flags (`--profile`, `--proxy`, `--ssh`, ...) as a normal launch. Codex
+  arguments, `--shell`, `--clean*` and `--build-only` are refused with it.
+- The box runs sshd instead of Codex; the app starts `codex app-server` over
+  SSH itself. Login shells get the environment a normal launch gives Codex
+  (mise's PATH, `CODEX_HOME`, `--env` and profile values, the proxy's,
+  `OPENAI_API_KEY` if set), from a file in the box's RAM, never on disk.
+- Reachable from the Mac only, at `127.0.0.1:<port>`. On a Mac a relay on the
+  host's loopback forwards to the VM, and the box accepts SSH from the Mac's own
+  address on its network and nothing else (`container run --publish` resets
+  every connection in container 1.7.1; the VM's address alone could be routed
+  to from the LAN, as the Mac forwards IP). Under podman the port is published
+  on the host's loopback.
+- Key login as root only, with `~/.ssh/agent-box_ed25519` (made once). No
+  agent or X11 forwarding, no local (`-L`) forwards; remote (`-R`) forwards
+  are allowed, as the app uses one so the remote Codex can reach its desktop
+  tools. The box's host key lives in `~/.codex-box/.box-sshd/`, so it survives
+  restarts.
+- Files: the hosts are in `~/.ssh/agent-box.config` (one block per project,
+  rewritten by each `--serve`; the port, from 22000–22999, stays the same
+  unless something else has taken it) and their
+  host keys in `~/.ssh/agent-box.known_hosts`. `~/.ssh/config` gets one line at
+  the top, `Include agent-box.config`, and is otherwise left as it is. The
+  box's output goes to `~/.local/state/agent-box/serve/<name>.log`.
+- A served box and a normal launch share `~/.codex-box` (logins, sessions), as
+  two normal launches do.
 
 ## Two boxes at once
 
